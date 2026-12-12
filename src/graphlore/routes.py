@@ -67,7 +67,7 @@ import re
 from typing import Any
 
 from .apis import _strip_quotes
-from .spans import _cached_file_analysis, _ts_parser_for
+from .spans import _cached_file_analysis, _ts_parser_for, _ts_source
 
 # One recognized registration: framework label, upper-cased HTTP method (ANY
 # when the idiom doesn't pin one), URL pattern, handler name ("<inline>" for
@@ -441,6 +441,12 @@ def _routes_js(root: Any) -> list[RouteRow]:
             if t == "class_declaration":
                 handle_class(child, pending)
                 pending = []
+                # a method's body is read as a function's: an Express server
+                # wrapped in a class registers its routes in a `start()`
+                body = child.child_by_field_name("body")
+                for member in body.named_children if body is not None else ():
+                    if member.type == "method_definition":
+                        walk(member, [], params | parameters(member))
                 continue
             if t == "call_expression":
                 registration(child, params)
@@ -1849,12 +1855,12 @@ _TS_ROUTE_EXTRACTORS = {
 
 
 def _routes_treesitter(src: bytes, rel: str) -> list[RouteRow]:
-    parser, lang = _ts_parser_for(rel)
+    parser, lang = _ts_parser_for(rel, src)
     extractor = _TS_ROUTE_EXTRACTORS.get(str(lang or "").lower())
     if parser is None or extractor is None:
         return []
     try:
-        root = parser.parse(src).root_node
+        root = parser.parse(_ts_source(rel, src)).root_node
         return extractor(root)
     except Exception:  # parse failure / grammar drift: degrade to no visibility
         return []

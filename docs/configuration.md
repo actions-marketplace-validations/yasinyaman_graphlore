@@ -5,6 +5,37 @@ Toolsets, transports, environment variables and network behavior.
 Back to the [README](../README.md) · [Tool reference](tools.md) ·
 [Concepts](concepts.md) · [Benchmark](benchmark.md)
 
+## Installing
+
+```bash
+pip install graphlore
+```
+
+graphlore's native engine, which builds the graph, comes with it as a prebuilt
+wheel: no Rust toolchain is needed. To run it with nothing installed:
+`uvx graphlore`. The plugins install it for you ([clients](clients.md#install-as-a-plugin)).
+
+Optional extras, installed as `graphlore[extra]`: `embed` (static code
+embeddings for the built-in search behind `graphlore_locate`), `treesitter`
+(spans for non-Python languages; without it the native engine's compiled-in
+grammars give them), `tiktoken` (exact token counts), `watch` (re-sync on file
+changes), `remote` (OAuth on the HTTP transport).
+
+`graphlore setup <client> --write` writes a client's config
+([clients](clients.md)); without `--write` it prints the block and where it
+goes. For a client it does not know, the block is:
+
+```json
+{
+  "mcpServers": {
+    "graphlore": {
+      "command": "graphlore",
+      "env": { "GRAPHLORE_PROJECT_DIR": "/absolute/path/to/your/project" }
+    }
+  }
+}
+```
+
 ## Running the server
 
 ```bash
@@ -23,6 +54,13 @@ renamed from `graphify-mcp`: that name collided with the `graphify-mcp` console
 script `graphifyy` ships for its own embedded server.
 
 ## Claude Code plugin
+
+```
+/plugin install graphlore --marketplace yasinyaman/graphlore
+```
+
+On Claude Code older than 2.1.275, run `/plugin marketplace add yasinyaman/graphlore`
+and then `/plugin install graphlore@graphlore`.
 
 The plugin starts the server with [`uvx`](https://docs.astral.sh/uv/) from its
 own copy of this repository, so **`uv` must be installed**. It installs graphlore
@@ -249,7 +287,7 @@ analysis is most of a large build's time: on nginx 20 of 30 seconds). The build 
 
 How far its name resolution goes is written down rule by rule:
 [resolution-rules.md](resolution-rules.md) lists each language's rules with
-whether the engine follows them (3,182 of 3,591 cases hold),
+whether the engine follows them (3,189 of 3,598 cases hold),
 [open-cases.md](open-cases.md) the ones that do not, and
 [native-engine.md](native-engine.md) what it extracts, how its edges are
 checked against the compilers, and the roadmap.
@@ -281,13 +319,14 @@ checked against the compilers, and the roadmap.
 | `GRAPHLORE_EMBED_MODEL` | `minishlab/potion-code-16M-v2` | The built-in index's dense tier (`[embed]` extra): a Hugging Face model id, a local model directory, or `off` for BM25 only |
 | `GRAPHLORE_EMBED_LOAD_TIMEOUT` | `20` | Seconds a search call waits for the embedding model to load (on first use, its download) before it answers with BM25 alone and says so; the load goes on in the background and a later call uses the model. `0` never waits |
 | `GRAPHLORE_CACHE_DIR` | `$XDG_CACHE_HOME/graphlore` (`~/.cache/graphlore`) | Where the built-in index keeps chunk vectors between runs, and `graphlore hook` its index of the graph's names (one file per project; never inside the project); `off` keeps them in memory only |
-| `GRAPHLORE_HOOKS` | on | `0`: `graphlore hook` (the Claude Code plugin's hooks, `graphlore setup claude-code --with-hooks`) says nothing. See [Claude Code](clients.md#claude-code) |
-| `GRAPHLORE_SEARCH_KERNEL` | _(auto)_ | `python` forces the built-in index's reference kernel even when the native engine's (graphlore-engine 0.5.80 or later) is installed |
+| `GRAPHLORE_HOOKS` | on | `0`: `graphlore hook` (the Claude Code plugin's hooks, `graphlore setup claude-code --with-hooks`) says nothing. A graph.json over 256 MiB is not read by a hook (its notes need the name index built from it). See [Claude Code](clients.md#claude-code) |
+| `GRAPHLORE_SEARCH_KERNEL` | _(auto)_ | `python` forces the built-in index's reference kernel and store even when the native engine's are installed (the kernel from graphlore-engine 0.5.80, the store from 0.5.86) |
 | `GRAPHLORE_SCIP` | `auto` | SCIP index files to check the graph against ([concepts](concepts.md#a-compilers-answer-scip-indexes)): `auto` reads `index.scip` at the project root or in the output directory, `off` none, or a comma-separated list of paths inside the project (one per Go module: [Go and C#](concepts.md#go-and-c)) |
 | `GRAPHLORE_VIZ` | on | `0`: no `graph.html` after a build, `cluster_only` or `graphlore_prune` (`graphlore_build(viz=False)` for one build); `graphlore_set_labels(regenerate=True)` still writes the page it is asked to |
 | `GRAPHLORE_WATCH` | `0` | Filesystem watcher: auto re-sync on structural changes (`[watch]` extra) |
 | `GRAPHLORE_WATCH_DEBOUNCE` | `2.0` | Watcher debounce window (seconds) |
 | `GRAPHLORE_OFFLINE` | `0` | Refuse every path graphlore knows reaches the network (see [What reaches the network](#what-reaches-the-network-and-when)) |
+| `GRAPHLORE_GC_PAUSE` | on | `0`: leave Python's cyclic garbage collector alone during a tool call. By default it is paused for the call, then one collection runs and what the call kept (its caches) is frozen, which the collector does not walk again: the first calls on a large graph take 20 to 40% less time |
 | `GRAPHLORE_STRUCTURED` | `1` | `0` → plain-text tool results, without `structuredContent` / `isError` |
 
 > The pre-rename `GRAPHIFY_*` spellings, and a `graphify-out/` /

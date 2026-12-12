@@ -233,7 +233,7 @@ pub fn file_facts(
     let Some(lang) = lang else { return facts };
     let original = src;
     let mut at = std::time::Instant::now();
-    let prepared = prepare(lang, src);
+    let prepared = prepare(lang, rel, src);
     let src = &prepared[..];
     step(0, &mut at);
     match parse(lang, src, deadline) {
@@ -272,6 +272,18 @@ pub fn file_facts(
                         nodes.push((child, nested));
                     }
                 }
+            }
+            // the bodies' fingerprints, as `review._treesitter_bodies` reads
+            // them: from the source as written (Python's are `ast`'s)
+            if lang != Lang::Python {
+                facts.bodies = if src == original {
+                    crate::bodies::bodies(root, src)
+                } else {
+                    match parse(lang, original, deadline) {
+                        Ok(raw) => crate::bodies::bodies(raw.root_node(), original),
+                        Err(_) => Vec::new(),
+                    }
+                };
             }
             step(2, &mut at);
             facts.test_regions = module.test_regions(root, src);
@@ -346,7 +358,11 @@ fn unrecovered_c_definitions(src: &[u8], defs: &[crate::Def]) -> Vec<crate::fact
 /// The facts of a file given only its path and contents (detects the language).
 /// The source as the parser is given it: unchanged, or with what would
 /// mislead the grammar blanked.
-fn prepare(lang: Lang, src: &[u8]) -> Cow<'_, [u8]> {
+fn prepare<'s>(lang: Lang, rel: &str, src: &'s [u8]) -> Cow<'s, [u8]> {
+    // a Vue component is read as its `<script>` blocks
+    if is_vue(rel) {
+        return Cow::Owned(blank_vue_template(src));
+    }
     // C, C++: the branches of an `#if` that each leave a brace open are one
     // piece of code written twice; the parser is given the first
     // (C#: an `#if` in the middle of an expression is parsed once)
@@ -384,6 +400,81 @@ fn prepare(lang: Lang, src: &[u8]) -> Cow<'_, [u8]> {
     out
 }
 
+/// Whether a path is a Vue single-file component.
+pub fn is_vue(rel: &str) -> bool {
+    rel.len() > 4 && rel[rel.len() - 4..].eq_ignore_ascii_case(".vue")
+}
+
+/// The contents of a Vue component's `<script>` blocks, as byte ranges, with
+/// each block's `lang` (`ts`, `tsx`, …; `None` when it names none). A block
+/// is a `<script` tag that begins a line (after spaces or tabs), as the
+/// component's top-level blocks are written, to the next `</script`; a tag
+/// that closes itself (`<script src="x.js" />`) holds nothing.
+/// `_vue_scripts` is the same rule.
+pub fn vue_scripts(src: &[u8]) -> Vec<(usize, usize, Option<String>)> {
+    static LANG: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+    let lang_attr = LANG.get_or_init(|| {
+        regex::bytes::Regex::new(r#"(?i)(?:^|\s)lang\s*=\s*["']?([A-Za-z]+)"#).expect("valid regex")
+    });
+    let lower = src.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < src.len() {
+        let line_end = src[at..].iter().position(|b| *b == b'\n').map_or(src.len(), |p| at + p);
+        let start = at + src[at..line_end].iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
+        let opens = lower[start..].starts_with(b"<script")
+            && lower
+                .get(start + 7)
+                .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'));
+        if !opens {
+            at = line_end + 1;
+            continue;
+        }
+        // the end of the opening tag: its first `>` outside a quoted value
+        let mut quote = None;
+        let mut close = None;
+        for (k, &b) in src.iter().enumerate().skip(start + 7) {
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    close = Some(k);
+                    break;
+                }
+                None => {}
+            }
+        }
+        let Some(close) = close else { break };
+        let attrs = &src[start + 7..close];
+        let lang = lang_attr
+            .captures(attrs)
+            .and_then(|c| c.get(1))
+            .map(|m| String::from_utf8_lossy(m.as_bytes()).to_ascii_lowercase());
+        if attrs.last() == Some(&b'/') {
+            at = close + 1;
+            continue;
+        }
+        let body = close + 1;
+        let end = find(&lower[body..], b"</script").map_or(src.len(), |p| body + p);
+        out.push((body, end, lang));
+        at = end;
+    }
+    out
+}
+
+/// A Vue component as its script: every byte outside its `<script>` blocks
+/// blanked to a space (line breaks kept), so lines and offsets are the
+/// file's own. `_blank_vue_template` is the same rule.
+pub fn blank_vue_template(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> =
+        src.iter().map(|&b| if b == b'\n' || b == b'\r' { b } else { b' ' }).collect();
+    for (a, b, _) in vue_scripts(src) {
+        out[a..b].copy_from_slice(&src[a..b]);
+    }
+    out
+}
+
 /// The definitions of one source file and nothing else: `file_facts`'s
 /// `defs` without reading references, requests or tests. C++ reads them all,
 /// because whether a declaration is a misread variable (`Def::unspanned`)
@@ -398,10 +489,30 @@ pub fn defs_for_source(rel: &str, src: &[u8], deadline: Option<Duration>) -> Vec
     if lang == Lang::Cpp {
         return file_facts(rel, src, Some(lang), None, deadline).defs;
     }
-    let prepared = prepare(lang, src);
+    let prepared = prepare(lang, rel, src);
     match parse(lang, &prepared, deadline) {
         Ok(tree) => generic::walk_defs(lang.module(), tree.root_node(), &prepared),
         Err(_) => Vec::new(),
+    }
+}
+
+/// `bodies::bodies` of one file as `file_facts` keeps them, parsing the
+/// source as written and nothing else: none for Python (`ast`'s rule) or a
+/// file the engine does not read as a language.
+pub fn bodies_for_source(
+    rel: &str,
+    src: &[u8],
+    deadline: Option<Duration>,
+) -> Vec<(u32, [u8; 20], u32)> {
+    if docs::detect(rel).is_some() {
+        return Vec::new();
+    }
+    match lang::detect(rel, Some(src)) {
+        Some(lang) if lang != Lang::Python => match parse(lang, src, deadline) {
+            Ok(tree) => crate::bodies::bodies(tree.root_node(), src),
+            Err(_) => Vec::new(),
+        },
+        _ => Vec::new(),
     }
 }
 
